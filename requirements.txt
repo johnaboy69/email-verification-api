@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+dnspython
+idna
+python-whois
+email-validator
