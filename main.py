@@ -1,128 +1,138 @@
-# ================================
-# IMPORTS
-# ================================
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
-from fastapi.middleware.cors import CORSMiddleware
-
+from pydantic import BaseModel
+from typing import List, Optional
+import re
 import dns.resolver
 import idna
-import whois
-import logging
-import re
-import time
-
 from functools import lru_cache
-from datetime import datetime
-from email_validator import validate_email, EmailNotValidError
+import time
+import whois
 
 # ================================
 # APP INIT
 # ================================
-app = FastAPI(title="Indian Email Verification API")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # restrict later in production if needed
-    allow_methods=["*"],
-    allow_headers=["*"],
+app = FastAPI(
+    title="Indian Email Verifier API",
+    description="Advanced email & phone verification with fraud detection",
+    version="1.2.0"
 )
 
 # ================================
-# LOGGING
+# CONFIG
 # ================================
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("app")
 
-# ================================
-# RATE LIMIT (NO REDIS)
-# ================================
 RATE_LIMIT = 10
 request_log = {}
 
-def rate_limiter(request: Request):
-    ip = request.client.host
-    now = time.time()
+# ================================
+# MODELS
+# ================================
 
-    if ip not in request_log:
-        request_log[ip] = []
-
-    # Keep last 60 seconds only + limit memory
-    request_log[ip] = [t for t in request_log[ip] if now - t < 60][-RATE_LIMIT:]
-
-    if len(request_log[ip]) >= RATE_LIMIT:
-        logger.warning(f"Rate limit exceeded for IP: {ip}")
-        raise HTTPException(status_code=429, detail="Rate limit exceeded")
-
-    request_log[ip].append(now)
+class VerifyRequest(BaseModel):
+    email: Optional[str] = None
+    phone: Optional[str] = None
 
 # ================================
-# CONFIG DATA
+# DATA
 # ================================
-DISPOSABLE_DOMAINS = {
+
+disposable_domains = {
     "tempmail.com", "10minutemail.com", "guerrillamail.com",
     "mailinator.com", "email4.in", "hi2.in", "mailed.in"
 }
 
-FREE_DOMAINS = {
+free_domains = {
     "gmail.com", "yahoo.com", "hotmail.com",
     "outlook.com", "icloud.com", "rediffmail.com", "zoho.com"
 }
 
-EDU_SUFFIXES = (".ac.in", ".edu.in", ".res.in")
-GOV_SUFFIXES = (".gov.in", ".nic.in")
+risky_domains = {
+    "spamdomain.com", "fraudmail.net"
+}
+
+edu_suffixes = (".ac.in", ".edu.in", ".res.in")
+gov_suffixes = (".gov.in", ".nic.in")
+
+email_regex = re.compile(r'^[\w\.-]+@[\w\.-]+\.\w+$')
 
 # ================================
 # HELPERS
 # ================================
-def validate_email_format(email: str):
-    try:
-        valid = validate_email(email)
-        return True, valid.email
-    except EmailNotValidError:
-        return False, email
 
-@lru_cache(maxsize=1024)
-def check_mx(domain: str):
+@lru_cache(maxsize=512)
+def check_mx(domain):
     try:
         ascii_domain = idna.encode(domain).decode()
-        dns.resolver.resolve(ascii_domain, 'MX', lifetime=3)
+        dns.resolver.resolve(ascii_domain, 'MX')
         return True
     except:
         return False
 
-@lru_cache(maxsize=512)
-def domain_age_days(domain: str):
+def get_provider_type(domain):
+    if any(domain.endswith(s) for s in edu_suffixes):
+        return "edu"
+    elif any(domain.endswith(s) for s in gov_suffixes):
+        return "government"
+    elif domain in free_domains:
+        return "free"
+    else:
+        return "corporate"
+
+def get_domain_age(domain):
     try:
         w = whois.whois(domain)
         creation = w.creation_date
         if isinstance(creation, list):
             creation = creation[0]
-        if creation:
-            return (datetime.now() - creation).days
+        return int((time.time() - creation.timestamp()) // 86400)
     except:
         return None
 
-def get_provider(domain: str):
-    if any(domain.endswith(s) for s in EDU_SUFFIXES):
-        return "edu"
-    elif any(domain.endswith(s) for s in GOV_SUFFIXES):
-        return "government"
-    elif domain in FREE_DOMAINS:
-        return "free"
-    return "corporate"
+def rate_limiter(request: Request):
+    ip = request.client.host
+    current_time = time.time()
+
+    if ip not in request_log:
+        request_log[ip] = []
+
+    request_log[ip] = [t for t in request_log[ip] if current_time - t < 60]
+
+    if len(request_log[ip]) >= RATE_LIMIT:
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+
+    request_log[ip].append(current_time)
+
+def is_valid_phone(phone):
+    return phone.isdigit() and len(phone) == 10
 
 # ================================
 # CORE LOGIC
 # ================================
+
 def process_verification(email: str = None, phone: str = None):
 
-    # 🔐 INPUT VALIDATION
-    if email and len(email) > 254:
-        raise HTTPException(status_code=400, detail="Email too long")
-
-    if phone and len(phone) > 15:
-        raise HTTPException(status_code=400, detail="Phone too long")
+    # NULL INPUT
+    if not email and not phone:
+        return {
+            "email": email,
+            "phone": phone,
+            "valid_format": False,
+            "phone_valid": False,
+            "is_disposable": False,
+            "mx_valid": False,
+            "provider_type": None,
+            "domain_age_days": None,
+            "domain_age_status": "unavailable",
+            "domain_trust": None,
+            "is_blacklisted": False,
+            "risk_score": 100,
+            "risk_level": "high",
+            "fraud_probability": "100%",
+            "confidence_score": "0%",
+            "reasons": ["No input provided"]
+        }
 
     result = {
         "email": email,
@@ -132,28 +142,46 @@ def process_verification(email: str = None, phone: str = None):
         "is_disposable": False,
         "mx_valid": False,
         "provider_type": None,
+        "domain_age_days": None,
+        "domain_age_status": None,
+        "domain_trust": None,
+        "is_blacklisted": False,
         "risk_score": 0,
-        "risk_level": "low",
-        "fraud_probability": 0,
+        "risk_level": None,
+        "fraud_probability": "",
+        "confidence_score": "",
         "reasons": []
     }
 
+    # ============================
     # EMAIL CHECK
+    # ============================
+
     if email:
-        valid, normalized = validate_email_format(email)
-        result["valid_format"] = valid
-        email = normalized
+        email = email.strip()
 
-        if not valid:
-            result["risk_score"] += 30
-            result["reasons"].append("Invalid email format")
+        if not email_regex.match(email):
+            return {
+                **result,
+                "risk_score": 100,
+                "risk_level": "high",
+                "fraud_probability": "100%",
+                "confidence_score": "0%",
+                "reasons": ["Invalid email format"]
+            }
 
+        result["valid_format"] = True
         domain = email.split("@")[-1].lower()
 
-        if domain in DISPOSABLE_DOMAINS:
+        if domain in disposable_domains:
             result["is_disposable"] = True
-            result["risk_score"] += 50
+            result["risk_score"] += 70
             result["reasons"].append("Disposable email domain")
+
+        if domain in risky_domains:
+            result["is_blacklisted"] = True
+            result["risk_score"] += 50
+            result["reasons"].append("Blacklisted domain")
 
         if check_mx(domain):
             result["mx_valid"] = True
@@ -161,85 +189,109 @@ def process_verification(email: str = None, phone: str = None):
             result["risk_score"] += 30
             result["reasons"].append("No MX records")
 
-        provider = get_provider(domain)
+        age = get_domain_age(domain)
+
+        if age is None:
+            result["domain_age_days"] = None
+            result["domain_age_status"] = "unavailable"
+            result["reasons"].append("Domain age unavailable")
+
+            if not result["mx_valid"]:
+                result["risk_score"] += 10
+        else:
+            result["domain_age_days"] = age
+            result["domain_age_status"] = "available"
+
+            if age > 2000:
+                result["domain_trust"] = "high"
+            elif age > 365:
+                result["domain_trust"] = "medium"
+            else:
+                result["domain_trust"] = "low"
+
+        provider = get_provider_type(domain)
         result["provider_type"] = provider
 
         if provider == "free":
             result["risk_score"] += 10
             result["reasons"].append("Free email provider")
 
-        age = domain_age_days(domain)
-        if age is not None and age < 180:
-            result["risk_score"] += 20
-            result["reasons"].append("New domain (possible fraud)")
-
         if domain.endswith(".in"):
-            result["risk_score"] = max(0, result["risk_score"] - 5)
+            result["risk_score"] -= 5
 
-    # PHONE CHECK (India)
+    # ============================
+    # PHONE CHECK
+    # ============================
+
     if phone:
-        phone = phone.replace("+91", "").strip()
-        if re.match(r'^[6-9]\d{9}$', phone):
+        if is_valid_phone(phone):
             result["phone_valid"] = True
         else:
-            result["risk_score"] += 20
-            result["reasons"].append("Invalid Indian phone number")
+            result["risk_score"] += 10
+            result["reasons"].append("Invalid phone format")
+    else:
+        result["risk_score"] += 10
+        result["reasons"].append("Phone number missing")
 
-    # FINAL SCORE
+    # ============================
+    # FINAL SCORING
+    # ============================
+
     score = max(0, result["risk_score"])
 
-    if score >= 70:
+    if score >= 60:
         result["risk_level"] = "high"
-    elif score >= 30:
+    elif score >= 25:
         result["risk_level"] = "medium"
     else:
         result["risk_level"] = "low"
 
+    fraud_prob = round(score)
+    confidence = 100 - fraud_prob
+
     result["risk_score"] = score
-    result["fraud_probability"] = round(min(1, score / 100), 2)
+    result["fraud_probability"] = f"{fraud_prob}%"
+    result["confidence_score"] = f"{confidence}%"
 
     return result
 
 # ================================
-# ROUTES
+# ENDPOINTS
 # ================================
+
+@app.get("/")
+def root():
+    return {"message": "Indian Email Verifier API is running"}
+
 @app.get("/verify")
-async def verify(
-    request: Request,
-    email: str = None,
-    phone: str = None
-):
+def verify(request: Request, email: str = None, phone: str = None):
     rate_limiter(request)
     return JSONResponse(content=process_verification(email, phone))
 
 @app.post("/verify/bulk")
-async def bulk_verify(
-    request: Request,
-    emails: list[str]
-):
+def verify_bulk(request: Request, data: List[VerifyRequest]):
     rate_limiter(request)
-    return {"results": [process_verification(email=e) for e in emails]}
+
+    results = []
+    low_risk = 0
+    high_risk = 0
+
+    for item in data:
+        res = process_verification(item.email, item.phone)
+        results.append(res)
+
+        if res["risk_level"] == "low":
+            low_risk += 1
+        if res["risk_level"] == "high":
+            high_risk += 1
+
+    return JSONResponse(content={
+        "total": len(results),
+        "low_risk": low_risk,
+        "high_risk": high_risk,
+        "results": results
+    })
 
 @app.get("/health")
-async def health():
+def health():
     return {"status": "ok"}
-
-# ================================
-# LOGGING MIDDLEWARE
-# ================================
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
-    logger.info(f"{request.method} {request.url} - {request.headers.get('user-agent')}")
-    response = await call_next(request)
-    return response
-
-# ================================
-# GLOBAL ERROR HANDLER
-# ================================
-@app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-    logger.error(f"Error: {exc}")
-    return JSONResponse(
-        status_code=500,
-        content={"detail": "Internal server error"}
-    )
